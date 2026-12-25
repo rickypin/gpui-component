@@ -124,6 +124,13 @@ where
         self.undos.push(item);
     }
 
+    /// Forget what was undone. To be called along with [`Self::push`] where a
+    /// change only fits the state it was made in, as an edit of a text does:
+    /// redone after another change, it would go to the wrong place.
+    pub fn clear_redos(&mut self) {
+        self.redos.clear();
+    }
+
     /// The most recent change on the undo stack.
     pub(crate) fn last_undo_mut(&mut self) -> Option<&mut I> {
         self.undos.last_mut()

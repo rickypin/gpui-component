@@ -2172,6 +2172,10 @@ impl InputState {
         let old_text = text.slice(range.clone()).to_string();
         let new_range = range.start..range.start + new_text.len();
 
+        // What was undone has its offsets in the text without this change.
+        if old_text != new_text {
+            self.history.clear_redos();
+        }
         let mut change = Change::new(range, &old_text, new_range, new_text);
         change.selections_before = selections_before;
         self.history.push(change);

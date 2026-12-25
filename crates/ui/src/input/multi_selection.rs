@@ -1996,6 +1996,44 @@ mod tests {
         });
     }
 
+    /// What was undone before an edit is not to be redone after it: its
+    /// offsets are those of the text without that edit.
+    #[gpui::test]
+    fn test_an_edit_ends_what_can_be_redone(cx: &mut TestAppContext) {
+        let (input, mut cx) = build(cx, "one two");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_selected_ranges([7..7], cx);
+                state.replace_text_in_range(None, " three", window, cx);
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "one two");
+
+                state.set_selected_ranges([0..4], cx);
+                state.replace_text_in_range(None, "", window, cx);
+                assert_eq!(state.value(), "two");
+                state.redo(&crate::input::Redo, window, cx);
+                assert_eq!(state.value(), "two", "typed after the undo");
+
+                // The edit itself is undone and redone as any other.
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "one two");
+                // Neither moving the cursor nor an edit without a change is
+                // an end to that.
+                state.set_selected_ranges([2..2], cx);
+                state.replace_text_in_range(None, "", window, cx);
+                state.redo(&crate::input::Redo, window, cx);
+                assert_eq!(state.value(), "two");
+                state.undo(&Undo, window, cx);
+
+                // An input method's text is an edit from its first letter.
+                state.replace_and_mark_text_in_range(None, "n", None, window, cx);
+                let typed = state.value();
+                state.redo(&crate::input::Redo, window, cx);
+                assert_eq!(state.value(), typed);
+            });
+        });
+    }
+
     #[gpui::test]
     fn test_indent_is_its_own_undo_step(cx: &mut TestAppContext) {
         let (input, mut cx) = build(cx, "a\nb");
