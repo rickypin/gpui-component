@@ -1960,7 +1960,10 @@ impl InputState {
             cx.stop_propagation();
         }
 
-        self.diagnostic_popover = None;
+        // Also when there was nothing to scroll, which notifies nobody.
+        if self.diagnostic_popover.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub(super) fn update_scroll_offset(
@@ -1987,8 +1990,10 @@ impl InputState {
             offset.y.clamp(safe_y_range.start, safe_y_range.end)
         };
         offset.x = offset.x.clamp(safe_x_range.start, safe_x_range.end);
-        self.scroll_handle.set_offset(offset);
-        cx.notify();
+        if self.scroll_handle.offset() != offset {
+            self.scroll_handle.set_offset(offset);
+            cx.notify();
+        }
     }
 
     /// Scroll to make the given offset visible.
@@ -2666,6 +2671,19 @@ impl InputState {
             self.placeholder = placeholder.into();
         }
         cx.notify();
+    }
+
+    /// Where the last paint left the input, for telling whether one changed it.
+    pub(super) fn painted(&self) -> impl PartialEq + use<> {
+        (
+            self.last_layout.is_some(),
+            self.last_bounds,
+            self.input_bounds,
+            self.last_cursor,
+            self.last_selected_range,
+            self.scroll_size,
+            self.scroll_handle.offset(),
+        )
     }
 
     pub(super) fn set_input_bounds(&mut self, new_bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
@@ -3492,6 +3510,103 @@ ORDER BY id
              Before: {:?}\nAfter: {:?}",
             colored_before, colored_after
         );
+    }
+
+    /// A view that gpui keeps from frame to frame is not drawn again because
+    /// there is an input in it, and is when the input changed.
+    #[gpui::test]
+    fn test_an_input_leaves_the_view_around_it_reusable(cx: &mut TestAppContext) {
+        struct Kept {
+            input: Entity<InputState>,
+            draws: usize,
+        }
+        impl Render for Kept {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.draws += 1;
+                div()
+                    .size_full()
+                    .child(crate::input::Input::new(&self.input))
+            }
+        }
+        struct Around(Entity<Kept>);
+        impl Render for Around {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let style = gpui::StyleRefinement::default().w(px(200.)).h(px(40.));
+                div()
+                    .size_full()
+                    .child(gpui::AnyView::from(self.0.clone()).cached(style))
+            }
+        }
+
+        let mut made = None;
+        let window = cx.update(|cx| {
+            crate::init(cx);
+            cx.open_window(Default::default(), |window, cx| {
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+                let kept = cx.new(|_| Kept {
+                    input: input.clone(),
+                    draws: 0,
+                });
+                let around = cx.new(|_| Around(kept.clone()));
+                made = Some((input, kept, around.clone()));
+                cx.new(|cx| Root::new(around, window, cx))
+            })
+            .unwrap()
+        });
+        let (input, kept, around) = made.unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let draws = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            kept.read_with(cx, |kept, _| kept.draws)
+        };
+        let frame = |cx: &mut VisualTestContext| around.update(cx, |_, cx| cx.notify());
+
+        // The first one learns where the input is.
+        frame(&mut cx);
+        let settled = draws(&mut cx);
+        for _ in 0..3 {
+            frame(&mut cx);
+        }
+        assert_eq!(draws(&mut cx), settled, "nothing in it changed");
+
+        input.update_in(&mut cx, |input, window, cx| {
+            input.set_value("typed", window, cx)
+        });
+        assert!(draws(&mut cx) > settled, "its text changed");
+    }
+
+    /// Scrolling closes the message of a diagnostic, also where the input is at
+    /// its end and does not move.
+    #[gpui::test]
+    fn test_a_scroll_that_moves_nothing_still_closes_the_diagnostic(cx: &mut TestAppContext) {
+        let view = InputView::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        cx.run_until_parked();
+        let input = view.input.clone();
+        input.update(&mut cx, |input, cx| {
+            let mut found = DiagnosticSet::new(&Rope::from("select"));
+            let range = Position::new(0, 0)..Position::new(0, 6);
+            found.push(crate::highlighter::Diagnostic::new(range, "wrong"));
+            let entry = found.iter().next().unwrap().clone();
+            input.diagnostic_popover = Some(DiagnosticPopover::new(&entry, cx.entity(), cx));
+        });
+        let told = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = told.clone();
+        cx.update(|_, cx| cx.observe(&input, move |_, _| count.set(count.get() + 1)))
+            .detach();
+        input.update_in(&mut cx, |input, window, cx| {
+            let before = input.scroll_handle.offset();
+            let up = ScrollWheelEvent {
+                delta: gpui::ScrollDelta::Lines(point(0., 3.)),
+                ..Default::default()
+            };
+            input.on_scroll_wheel(&up, window, cx);
+            assert_eq!(input.scroll_handle.offset(), before);
+            assert!(input.diagnostic_popover.is_none());
+        });
+        cx.run_until_parked();
+        assert_eq!(told.get(), 1, "or it stays on the screen");
     }
 
     /// Regression test: `scroll_to` at end-of-buffer must produce a deferred
